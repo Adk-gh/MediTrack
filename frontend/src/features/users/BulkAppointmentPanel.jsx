@@ -1,6 +1,7 @@
 // C:\Users\HP\MediTrack\frontend\src\features\users\BulkAppointmentPanel.jsx
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import axios from 'axios';
+import * as XLSX from 'xlsx';
 import { supabase } from '../../supabase';
 import { createBulkAppointment } from '../../services/appointments.service';
 import { useTranslation } from 'react-i18next'; // <-- Imported i18next hook
@@ -30,19 +31,34 @@ const STATUS_STYLES = {
   rejected: { bg: 'bg-[#fef2f2]', text: 'text-[#dc2626]', label: 'Rejected' },
 };
 
-function parseCsvToIds(text) {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return [];
-  const stripQuotes = (s) => s.trim().replace(/^"|"$/g, '');
-  const headerCells = lines[0].split(',').map(stripQuotes);
-  const idColIdx = headerCells.findIndex((h) => /^(university[_ ]?id|student[_ ]?id|id|idno)$/i.test(h));
+const ID_HEADER_REGEX = /^(university[_ ]?id|student[_ ]?id|id|idno)$/i;
+
+// Reads the first sheet of an .xlsx file and returns unique University IDs.
+// Uses the "university_id"-style header column if found, otherwise column A.
+function parseXlsxToIds(buffer) {
+  const workbook = XLSX.read(buffer, { type: 'array' });
+  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  if (!sheet) return [];
+
+  // raw:false returns cell values as formatted text, so IDs keep leading zeros
+  // and never turn into numbers like 2.02e9.
+  const rows = XLSX.utils.sheet_to_json(sheet, {
+    header: 1,
+    raw: false,
+    defval: '',
+    blankrows: false,
+  });
+  if (rows.length === 0) return [];
+
+  const clean = (v) => String(v ?? '').trim();
+  const idColIdx = rows[0].map(clean).findIndex((h) => ID_HEADER_REGEX.test(h));
   const hasHeader = idColIdx !== -1;
-  const startRow  = hasHeader ? 1 : 0;
-  const colIdx    = hasHeader ? idColIdx : 0;
+  const startRow = hasHeader ? 1 : 0;
+  const colIdx = hasHeader ? idColIdx : 0;
+
   const ids = [];
-  for (let i = startRow; i < lines.length; i++) {
-    const cells = lines[i].split(',').map(stripQuotes);
-    const val = cells[colIdx];
+  for (let i = startRow; i < rows.length; i++) {
+    const val = clean(rows[i][colIdx]);
     if (val) ids.push(val);
   }
   return [...new Set(ids)];
@@ -179,22 +195,38 @@ export default function BulkAppointmentPanel({ currentPatient, userProfile }) {
   const handleFileChange = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
     setResult(null);
     setSubmitError('');
     setParseError('');
+
+    if (!/\.xlsx$/i.test(file.name)) {
+      setParseError(t('bulk.errNotXlsx', 'Please upload an Excel (.xlsx) file.'));
+      setStudentIds([]);
+      setFileName('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
     setFileName(file.name);
     const reader = new FileReader();
     reader.onload = () => {
-      const ids = parseCsvToIds(String(reader.result || ''));
-      if (ids.length === 0) {
-        setParseError(t('bulk.errNoIds', 'No University IDs found. Make sure the CSV has a "university_id" column, or one ID per row.'));
+      try {
+        const ids = parseXlsxToIds(reader.result);
+        if (ids.length === 0) {
+          setParseError(t('bulk.errNoIds', 'No University IDs found. Make sure the first sheet has a "university_id" column, or one ID per row in column A.'));
+          setStudentIds([]);
+          return;
+        }
+        setStudentIds(ids);
+      } catch (err) {
+        console.error('[BulkAppointmentPanel] XLSX parse error:', err);
+        setParseError(t('bulk.errRead', 'Could not read that file. Please try again.'));
         setStudentIds([]);
-        return;
       }
-      setStudentIds(ids);
     };
     reader.onerror = () => setParseError(t('bulk.errRead', 'Could not read that file. Please try again.'));
-    reader.readAsText(file);
+    reader.readAsArrayBuffer(file); // was readAsText for CSV
   };
 
   const removeId = (id) => setStudentIds((prev) => prev.filter((sid) => sid !== id));
@@ -208,74 +240,71 @@ export default function BulkAppointmentPanel({ currentPatient, userProfile }) {
 
   const canSubmit = studentIds.length > 0 && selectedPurposes.length > 0 && occasion.trim().length > 0 && !submitting;
 
-const handleSubmit = async () => {
-  if (!canSubmit) return;
+  const handleSubmit = async () => {
+    if (!canSubmit) return;
 
-  const reason = `${selectedPurposes.join(', ')} — ${occasion.trim()}`;
+    const reason = `${selectedPurposes.join(', ')} — ${occasion.trim()}`;
 
-  setSubmitting(true);
-  setSubmitError('');
-  setResult(null);
+    setSubmitting(true);
+    setSubmitError('');
+    setResult(null);
 
-  const hasMedicalClearance = selectedPurposes.includes('Medical Clearance');
-  const hasDentalClearance = selectedPurposes.includes('Dental Clearance');
+    const hasMedicalClearance = selectedPurposes.includes('Medical Clearance');
+    const hasDentalClearance = selectedPurposes.includes('Dental Clearance');
 
-  let resolvedServiceType = 'Medical Clearance';
+    let resolvedServiceType = 'Medical Clearance';
 
-  if (hasMedicalClearance && hasDentalClearance) {
-    resolvedServiceType = 'Medical and Dental Clearance';
-  } else if (hasDentalClearance) {
-    resolvedServiceType = 'Dental Clearance';
-  } else if (hasMedicalClearance) {
-    resolvedServiceType = 'Medical Clearance';
-  }
-
-  try {
-    const payload = {
-      authUid: currentPatient?.uid,
-      facultyName: currentPatient?.name,
-      facultyId:
-        userProfile?.university_id ||
-        currentPatient?.idno,
-      serviceType: resolvedServiceType,
-      reason,
-      studentIds,
-    };
-
-    const data = await createBulkAppointment(payload);
-
-    // Keep the form/modal open and display the result.
-    setResult(data);
-
-    // Clear the submitted form fields.
-    setStudentIds([]);
-    setFileName('');
-    setSelectedPurposes([]);
-    setOccasion('');
-
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    if (hasMedicalClearance && hasDentalClearance) {
+      resolvedServiceType = 'Medical and Dental Clearance';
+    } else if (hasDentalClearance) {
+      resolvedServiceType = 'Dental Clearance';
+    } else if (hasMedicalClearance) {
+      resolvedServiceType = 'Medical Clearance';
     }
 
-    // Do not automatically close the form.
-    // The user must manually click Back to Class Requests.
-  } catch (err) {
-    console.error(
-      '[BulkAppointmentPanel] Submission Error:',
-      err
-    );
+    try {
+      const payload = {
+        authUid: currentPatient?.uid,
+        facultyName: currentPatient?.name,
+        facultyId:
+          userProfile?.university_id ||
+          currentPatient?.idno,
+        serviceType: resolvedServiceType,
+        reason,
+        studentIds,
+      };
 
-    setSubmitError(
-      err.message ||
-        t(
-          'bulk.errSubmit',
-          'Could not submit the bulk request. Please try again.'
-        )
-    );
-  } finally {
-    setSubmitting(false);
-  }
-};
+      const data = await createBulkAppointment(payload);
+
+      // Keep the form/modal open and display the result.
+      setResult(data);
+
+      // Clear the submitted form fields.
+      setStudentIds([]);
+      setFileName('');
+      setSelectedPurposes([]);
+      setOccasion('');
+
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+
+      // Do not automatically close the form.
+      // The user must manually click Back to Class Requests.
+    } catch (err) {
+      console.error('[BulkAppointmentPanel] Submission Error:', err);
+
+      setSubmitError(
+        err.message ||
+          t(
+            'bulk.errSubmit',
+            'Could not submit the bulk request. Please try again.'
+          )
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <div className="flex flex-col h-full bg-[#f7faf8] overflow-y-auto">
@@ -294,7 +323,7 @@ const handleSubmit = async () => {
             <div className="mb-6">
               <div className="text-[16px] font-bold text-[#1a2e22]">{t('bulk.newBulkRequest', 'New Class Bulk Request')}</div>
               <div className="text-[12px] text-[#6b8577] mt-1">
-                {t('bulk.uploadCsvDesc', "Upload a CSV of your students' University IDs to request appointments for the whole group.")}
+                {t('bulk.uploadXlsxDesc', "Upload an Excel file of your students' University IDs to request appointments for the whole group.")}
               </div>
             </div>
 
@@ -309,12 +338,19 @@ const handleSubmit = async () => {
 
               <div className="flex flex-col gap-2">
                 <label className="text-[12px] font-bold text-[#466460] uppercase tracking-widest">
-                  {t('bulk.studentListCsv', 'Student List (CSV)')} <span className="normal-case font-medium text-[#9bb5a5]">{t('bulk.mustIncludeId', '* must include University ID')}</span>
+                  {t('bulk.studentListXlsx', 'Student List (Excel)')} <span className="normal-case font-medium text-[#9bb5a5]">{t('bulk.mustIncludeId', '* must include University ID')}</span>
                 </label>
 
                 <div className="border border-dashed border-[#c6dfd0] rounded-2xl px-4 py-8 flex flex-col items-center gap-3 bg-white">
-                  <i className="fa-solid fa-file-csv text-3xl text-[#9bb5a5]"></i>
-                  <input ref={fileInputRef} type="file" accept=".csv,text/csv" onChange={handleFileChange} disabled={submitting} className="text-[12px]" />
+                  <i className="fa-solid fa-file-excel text-3xl text-[#9bb5a5]"></i>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    onChange={handleFileChange}
+                    disabled={submitting}
+                    className="text-[12px]"
+                  />
                   {fileName && <div className="text-[12px] text-[#466460] font-bold">{fileName}</div>}
                 </div>
 
@@ -473,7 +509,7 @@ const handleSubmit = async () => {
               <div className="text-center py-16 text-[#9bb5a5] text-[13px] font-medium border border-dashed border-[#c6dfd0] rounded-3xl bg-white shadow-sm">
                 <i className="fa-regular fa-folder-open block text-4xl mb-4 text-[#c6dfd0]"></i>
                 {t('bulk.noRequestsFound1', 'No class bulk requests found.')}<br/>
-                {t('bulk.noRequestsFound2', 'Click "New Request" above to upload a CSV.')}
+                {t('bulk.noRequestsFound2', 'Click "New Request" above to upload an Excel file.')}
               </div>
             ) : (
               <div className="flex flex-col gap-8 pb-6">

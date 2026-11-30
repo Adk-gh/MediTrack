@@ -19,8 +19,8 @@ This document provides a comprehensive technical overview of how data flows thro
 | **Routing**          | React Router DOM         | Client-side navigation        |
 | **State Management** | React Context API        | Cross-component state sharing |
 | **Backend API**      | Node.js + Express        | RESTful API server            |
-| **Authentication**   | Firebase Auth            | User authentication           |
-| **Primary Database** | Firebase Firestore       | Real-time NoSQL database      |
+| **Authentication**   | Supabase Auth            | User authentication           |
+| **Primary Database** | Supabase                 | Real-time SQL database        |
 | **OCR Service**      | Python Flask + PaddleOCR | University ID verification    |
 
 ### Service Ports
